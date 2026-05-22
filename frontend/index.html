@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>电子书管理系统</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+    <script src="https://unpkg.com/axios/dist/axios.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/epub.js/0.3.93/epub.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+<div id="app">
+    <nav class="navbar">
+        <div class="nav-brand" @click="currentView='books'">
+            <span class="brand-icon">&#128218;</span>
+            <span class="brand-text">电子书管理</span>
+        </div>
+        <div class="nav-links">
+            <button :class="{active: currentView==='books'}" @click="currentView='books'">书架</button>
+            <button :class="{active: currentView==='upload'}" @click="currentView='upload'">上传</button>
+            <button :class="{active: currentView==='tags'}" @click="currentView='tags'; loadTags()">标签</button>
+        </div>
+        <div class="nav-search">
+            <input v-model="searchKeyword" @keyup.enter="searchBooks" placeholder="搜索书名、作者或ISBN..." />
+            <button @click="searchBooks">搜索</button>
+        </div>
+    </nav>
+
+    <!-- 书架视图 -->
+    <div v-if="currentView==='books'" class="view-container">
+        <div class="books-grid">
+            <div v-if="books.length===0" class="empty-state">
+                <p>书架空空如也，点击"上传"添加电子书吧！</p>
+            </div>
+            <div v-for="book in books" :key="book.id" class="book-card" @click="openBookDetail(book)">
+                <div class="book-cover">
+                    <img v-if="book.cover_path" :src="'/covers/' + book.cover_path" alt="封面" />
+                    <div v-else class="no-cover">
+                        <span>{{ book.file_format.toUpperCase() }}</span>
+                    </div>
+                </div>
+                <div class="book-info">
+                    <h3 class="book-title">{{ book.title }}</h3>
+                    <p class="book-author">{{ book.author || '未知作者' }}</p>
+                    <div class="book-meta">
+                        <span v-if="book.file_format" class="format-badge">{{ book.file_format }}</span>
+                        <span v-if="book.rating" class="rating">{{ book.rating.toFixed(1) }}</span>
+                    </div>
+                    <div v-if="book.tags && book.tags.length" class="book-tags">
+                        <span v-for="tag in book.tags" :key="tag.id" class="tag">{{ tag.name }}</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 上传视图 -->
+    <div v-if="currentView==='upload'" class="view-container">
+        <div class="upload-area">
+            <h2>上传电子书</h2>
+            <p>支持格式：EPUB、PDF、MOBI、TXT</p>
+            <div class="upload-dropzone" 
+                 :class="{dragover: isDragging}"
+                 @dragover.prevent="isDragging=true"
+                 @dragleave="isDragging=false"
+                 @drop.prevent="handleDrop"
+                 @click="$refs.fileInput.click()">
+                <input type="file" ref="fileInput" accept=".epub,.pdf,.mobi,.txt" @change="handleFileSelect" hidden />
+                <div class="upload-icon">&#128228;</div>
+                <p>拖拽文件到此处，或点击选择文件</p>
+            </div>
+            <div v-if="uploadProgress" class="upload-progress">
+                <div class="progress-bar" :style="{width: uploadProgress + '%'}"></div>
+                <span>{{ uploadProgress }}%</span>
+            </div>
+            <div v-if="uploadMessage" :class="['upload-message', uploadSuccess ? 'success' : 'error']">
+                {{ uploadMessage }}
+            </div>
+        </div>
+    </div>
+
+    <!-- 标签视图 -->
+    <div v-if="currentView==='tags'" class="view-container">
+        <div class="tags-section">
+            <h2>标签管理</h2>
+            <div class="add-tag-form">
+                <input v-model="newTagName" placeholder="新标签名称" @keyup.enter="createTag" />
+                <button @click="createTag">添加标签</button>
+            </div>
+            <div class="tags-list">
+                <div v-for="tag in tags" :key="tag.id" class="tag-item">
+                    <span class="tag-name">{{ tag.name }}</span>
+                    <span class="tag-count">{{ tag.books ? tag.books.length : 0 }} 本书</span>
+                </div>
+                <div v-if="tags.length===0" class="empty-state">
+                    <p>暂无标签</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 书籍详情模态框 -->
+    <div v-if="showDetail" class="modal-overlay" @click.self="showDetail=false">
+        <div class="modal-content detail-modal">
+            <button class="modal-close" @click="showDetail=false">&times;</button>
+            <div class="detail-layout">
+                <div class="detail-cover">
+                    <img v-if="selectedBook.cover_path" :src="'/covers/' + selectedBook.cover_path" alt="封面" />
+                    <div v-else class="no-cover large">
+                        <span>{{ (selectedBook.file_format || '').toUpperCase() }}</span>
+                    </div>
+                    <div class="detail-actions">
+                        <button v-if="selectedBook.file_path" class="btn-read" @click="openReader(selectedBook)">
+                            &#128214; 阅读
+                        </button>
+                        <button class="btn-secondary" @click="downloadBook(selectedBook)">&#11015; 下载</button>
+                        <button class="btn-danger" @click="confirmDelete(selectedBook)">&#128465; 删除</button>
+                    </div>
+                </div>
+                <div class="detail-info">
+                    <h2>{{ selectedBook.title }}</h2>
+                    <div class="detail-meta">
+                        <p v-if="selectedBook.author"><strong>作者：</strong>{{ selectedBook.author }}</p>
+                        <p v-if="selectedBook.publisher"><strong>出版社：</strong>{{ selectedBook.publisher }}</p>
+                        <p v-if="selectedBook.publish_date"><strong>出版日期：</strong>{{ selectedBook.publish_date }}</p>
+                        <p v-if="selectedBook.isbn"><strong>ISBN：</strong>{{ selectedBook.isbn }}</p>
+                        <p v-if="selectedBook.language"><strong>语言：</strong>{{ selectedBook.language }}</p>
+                        <p v-if="selectedBook.page_count"><strong>页数：</strong>{{ selectedBook.page_count }}</p>
+                        <p v-if="selectedBook.file_format"><strong>格式：</strong>{{ selectedBook.file_format.toUpperCase() }}</p>
+                        <p v-if="selectedBook.file_size"><strong>大小：</strong>{{ formatSize(selectedBook.file_size) }}</p>
+                        <p v-if="selectedBook.rating"><strong>评分：</strong>{{ selectedBook.rating.toFixed(1) }}</p>
+                        <p v-if="selectedBook.source_name"><strong>来源：</strong>{{ selectedBook.source_name }}</p>
+                    </div>
+                    <div v-if="selectedBook.description" class="detail-desc">
+                        <h4>简介</h4>
+                        <p>{{ selectedBook.description }}</p>
+                    </div>
+                    <div class="detail-tags-section">
+                        <h4>标签</h4>
+                        <div class="detail-tags">
+                            <span v-for="tag in selectedBook.tags" :key="tag.id" class="tag removable" @click="removeTagFromBook(selectedBook, tag)">
+                                {{ tag.name }} &times;
+                            </span>
+                            <div class="add-tag-inline">
+                                <input v-model="addTagInput" placeholder="添加标签" @keyup.enter="addTagToBook(selectedBook)" />
+                                <button @click="addTagToBook(selectedBook)">+</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="detail-metadata-section">
+                        <h4>在线获取元数据</h4>
+                        <div class="metadata-search-form">
+                            <input v-model="metaSearchTitle" placeholder="书名" />
+                            <input v-model="metaSearchAuthor" placeholder="作者" />
+                            <input v-model="metaSearchIsbn" placeholder="ISBN" />
+                            <button @click="searchOnlineMetadata">搜索</button>
+                        </div>
+                        <div v-if="metaResults.length" class="metadata-results">
+                            <div v-for="(result, idx) in metaResults" :key="idx" class="meta-result-item" @click="applyMetadata(selectedBook, result)">
+                                <img v-if="result.cover_url" :src="result.cover_url" alt="" class="meta-cover-thumb" />
+                                <div class="meta-result-info">
+                                    <strong>{{ result.title }}</strong>
+                                    <span v-if="result.author">{{ result.author }}</span>
+                                    <span v-if="result.publisher">{{ result.publisher }}</span>
+                                    <span class="meta-source">{{ result.source_name }}</span>
+                                </div>
+                                <button class="btn-apply">应用</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 阅读器模态框 -->
+    <div v-if="showReader" class="reader-overlay">
+        <div class="reader-toolbar">
+            <button @click="closeReader">&larr; 返回</button>
+            <span class="reader-title">{{ readerBook ? readerBook.title : '' }}</span>
+            <span v-if="readerProgress" class="reader-progress">{{ readerProgress }}%</span>
+        </div>
+        <div id="reader-container" class="reader-container"></div>
+    </div>
+
+    <!-- 删除确认 -->
+    <div v-if="showDeleteConfirm" class="modal-overlay" @click.self="showDeleteConfirm=false">
+        <div class="modal-content confirm-modal">
+            <h3>确认删除</h3>
+            <p>确定要删除《{{ bookToDelete.title }}》吗？此操作不可撤销。</p>
+            <div class="confirm-actions">
+                <button class="btn-secondary" @click="showDeleteConfirm=false">取消</button>
+                <button class="btn-danger" @click="doDelete">删除</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 消息提示 -->
+    <div v-if="toastMessage" class="toast" :class="toastType">{{ toastMessage }}</div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
