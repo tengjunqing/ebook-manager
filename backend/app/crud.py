@@ -54,6 +54,9 @@ def update_book(db: Session, book_id: int, book: schemas.BookUpdate):
 def delete_book(db: Session, book_id: int):
     db_book = get_book(db, book_id)
     if db_book:
+        db.query(models.ReadingProgress).filter(
+            models.ReadingProgress.book_id == book_id
+        ).delete()
         db.delete(db_book)
         db.commit()
     return db_book

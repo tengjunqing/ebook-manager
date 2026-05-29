@@ -27,10 +27,16 @@ const app = Vue.createApp({
             toastMessage: '',
             toastType: 'info',
             epubInstance: null,
+            saveProgressTimer: null,
+            currentPdfPage: 1,
+            totalPdfPages: 0,
         };
     },
     mounted() {
         this.loadBooks();
+        window.addEventListener('beforeunload', () => {
+            this.saveCurrentProgress();
+        });
     },
     methods: {
         async loadBooks() {
@@ -181,30 +187,85 @@ const app = Vue.createApp({
                 this.showToast('应用元数据失败', 'error');
             }
         },
-        openReader(book) {
+        async loadReadingProgress(bookId) {
+            try {
+                const resp = await axios.get(`${API_BASE}/reading/progress/${bookId}`);
+                return resp.data;
+            } catch (e) {
+                return null;
+            }
+        },
+        async saveCurrentProgress() {
+            if (!this.readerBook) return;
+            let position = 0;
+            let total = 0;
+
+            if (this.readerBook.file_format === 'epub' && this.epubInstance) {
+                try {
+                    const location = this.epubInstance.rendition.currentLocation();
+                    if (location && location.start) {
+                        position = location.start.index || 0;
+                    }
+                    total = this.epubInstance.locations.length || 0;
+                } catch (e) { /* ignore */ }
+            } else if (this.readerBook.file_format === 'pdf') {
+                position = this.currentPdfPage;
+                total = this.totalPdfPages;
+            }
+
+            if (this.readerProgress > 0) {
+                try {
+                    await axios.post(`${API_BASE}/reading/progress`, {
+                        book_id: this.readerBook.id,
+                        current_position: position,
+                        total_positions: total,
+                        percentage: this.readerProgress / 100,
+                    });
+                } catch (e) { /* ignore */ }
+            }
+        },
+        startProgressAutoSave() {
+            if (this.saveProgressTimer) clearInterval(this.saveProgressTimer);
+            this.saveProgressTimer = setInterval(() => {
+                this.saveCurrentProgress();
+            }, 10000);
+        },
+        stopProgressAutoSave() {
+            if (this.saveProgressTimer) {
+                clearInterval(this.saveProgressTimer);
+                this.saveProgressTimer = null;
+            }
+        },
+        async openReader(book) {
             this.readerBook = book;
             this.showDetail = false;
             this.showReader = true;
             this.readerProgress = 0;
+            this.currentPdfPage = 1;
+            this.totalPdfPages = 0;
+
+            const saved = await this.loadReadingProgress(book.id);
             this.$nextTick(() => {
-                this.initReader(book);
+                this.initReader(book, saved);
             });
         },
-        async initReader(book) {
+        async initReader(book, savedProgress) {
             const container = document.getElementById('reader-container');
             container.innerHTML = '';
 
             if (book.file_format === 'epub') {
-                this.initEpubReader(book, container);
+                this.initEpubReader(book, container, savedProgress);
             } else if (book.file_format === 'pdf') {
-                this.initPdfReader(book, container);
+                this.initPdfReader(book, container, savedProgress);
             } else if (book.file_format === 'txt') {
                 this.initTxtReader(book, container);
             } else {
                 container.innerHTML = '<p style="text-align:center;padding:40px;color:#999;">暂不支持此格式的在线阅读，请下载后阅读</p>';
             }
+
+            this.startProgressAutoSave();
         },
-        initEpubReader(book, container) {
+        initEpubReader(book, container, savedProgress) {
             const url = `${API_BASE}/books/${book.id}/download`;
             if (typeof ePub !== 'undefined') {
                 try {
@@ -214,9 +275,16 @@ const app = Vue.createApp({
                         height: '100%',
                         spread: 'none',
                     });
-                    rendition.display();
 
                     this.epubInstance.locations.generate(1024).then(() => {
+                        if (savedProgress && savedProgress.current_position > 0) {
+                            this.readerProgress = Math.round(savedProgress.percentage * 100);
+                            const cfi = this.epubInstance.locations.cfiFromPercentage(savedProgress.percentage);
+                            rendition.display(cfi);
+                        } else {
+                            rendition.display();
+                        }
+
                         this.epubInstance.on('relocated', (location) => {
                             const pct = this.epubInstance.locations.percentageFromCfi(location.start.cfi);
                             this.readerProgress = Math.round(pct * 100);
@@ -234,7 +302,7 @@ const app = Vue.createApp({
                 container.innerHTML = '<p style="text-align:center;padding:40px;color:#999;">EPUB.js 未加载，请下载后阅读</p>';
             }
         },
-        initPdfReader(book, container) {
+        initPdfReader(book, container, savedProgress) {
             if (typeof pdfjsLib !== 'undefined') {
                 const url = `${API_BASE}/books/${book.id}/download`;
                 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
@@ -249,15 +317,25 @@ const app = Vue.createApp({
                 const loadingTask = pdfjsLib.getDocument(url);
                 loadingTask.promise.then((pdf) => {
                     totalPages = pdf.numPages;
-                    this.renderPdfPage(pdf, 1, canvasContainer);
+                    this.totalPdfPages = totalPages;
+
+                    if (savedProgress && savedProgress.current_position > 0) {
+                        currentPage = Math.max(1, Math.min(savedProgress.current_position, totalPages));
+                        this.readerProgress = Math.round((currentPage / totalPages) * 100);
+                    }
+
+                    this.currentPdfPage = currentPage;
+                    this.renderPdfPage(pdf, currentPage, canvasContainer);
 
                     container.addEventListener('keydown', (e) => {
                         if (e.key === 'ArrowRight' && currentPage < totalPages) {
                             currentPage++;
+                            this.currentPdfPage = currentPage;
                             this.renderPdfPage(pdf, currentPage, canvasContainer);
                             this.readerProgress = Math.round((currentPage / totalPages) * 100);
                         } else if (e.key === 'ArrowLeft' && currentPage > 1) {
                             currentPage--;
+                            this.currentPdfPage = currentPage;
                             this.renderPdfPage(pdf, currentPage, canvasContainer);
                             this.readerProgress = Math.round((currentPage / totalPages) * 100);
                         }
@@ -267,7 +345,7 @@ const app = Vue.createApp({
                     navDiv.style.cssText = 'text-align:center;padding:10px;position:sticky;top:0;background:white;z-index:10;border-bottom:1px solid #eee;';
                     navDiv.innerHTML = `
                         <button id="pdf-prev">上一页</button>
-                        <span id="pdf-page-info" style="margin:0 12px;">1 / ${totalPages}</span>
+                        <span id="pdf-page-info" style="margin:0 12px;">${currentPage} / ${totalPages}</span>
                         <button id="pdf-next">下一页</button>
                     `;
                     container.insertBefore(navDiv, canvasContainer);
@@ -275,6 +353,7 @@ const app = Vue.createApp({
                     document.getElementById('pdf-prev').onclick = () => {
                         if (currentPage > 1) {
                             currentPage--;
+                            this.currentPdfPage = currentPage;
                             this.renderPdfPage(pdf, currentPage, canvasContainer);
                             this.readerProgress = Math.round((currentPage / totalPages) * 100);
                             document.getElementById('pdf-page-info').textContent = `${currentPage} / ${totalPages}`;
@@ -283,6 +362,7 @@ const app = Vue.createApp({
                     document.getElementById('pdf-next').onclick = () => {
                         if (currentPage < totalPages) {
                             currentPage++;
+                            this.currentPdfPage = currentPage;
                             this.renderPdfPage(pdf, currentPage, canvasContainer);
                             this.readerProgress = Math.round((currentPage / totalPages) * 100);
                             document.getElementById('pdf-page-info').textContent = `${currentPage} / ${totalPages}`;
@@ -324,7 +404,9 @@ const app = Vue.createApp({
                     container.innerHTML = '<p style="text-align:center;padding:40px;color:#e74c3c;">TXT 文件加载失败</p>';
                 });
         },
-        closeReader() {
+        async closeReader() {
+            await this.saveCurrentProgress();
+            this.stopProgressAutoSave();
             if (this.epubInstance) {
                 this.epubInstance.destroy();
                 this.epubInstance = null;
